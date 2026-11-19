@@ -39,15 +39,22 @@ def read_sql(query):
     finally:
         conn.close()
 
-def write_to_db(df, table_name, save_mode ='replace'):
+def write_to_db(df, table_name, save_mode='replace', dedup_keys=None):
     """
     将DataFrame写入数据库
-    
+
     Args:
         df: DataFrame
         table_name: 目标表名
-        save_mode: 'replace'|'append'
+        save_mode: 'replace'|'append'|'upsert'
+            - 'append'：直接追加
+            - 'upsert'：按 dedup_keys 先去重（删除库中同键的旧行），再追加
+              适合"支持增量、且重跑不应产生重复行"的表（stock_bar / stock_resids / spec_vol / pricing_factors）
+        dedup_keys: 去重键列表，如 ['ts_code', 'trade_date']；upsert 模式必填
     """
+    if save_mode == 'upsert' and not dedup_keys:
+        raise ValueError("save_mode='upsert' 时必须提供 dedup_keys，例如 ['ts_code','trade_date']")
+
     conn = init_db()
     try:
         conn.register('temp_df', df)
@@ -56,18 +63,36 @@ def write_to_db(df, table_name, save_mode ='replace'):
         ## 取第一行.fetchone()的第一列[0]，如果大于0说明表格存在
         table_exists = conn.execute(table_exists_query).fetchone()[0] > 0
 
-        if table_exists:
-            if save_mode == 'replace':
-                conn.execute(f"DROP TABLE IF EXISTS {table_name}")
-                conn.execute(f"CREATE TABLE {table_name} AS SELECT * FROM temp_df")
-            else:  # append
-                conn.execute(f"INSERT INTO {table_name} SELECT * FROM temp_df")
-        else:
-            # 如果表格不存在，直接创建
+        if not table_exists:
             conn.execute(f"CREATE TABLE {table_name} AS SELECT * FROM temp_df")
-        print(f"{table_name}新增数据：{len(df)} 行")
+        elif save_mode == 'replace':
+            conn.execute(f"DROP TABLE IF EXISTS {table_name}")
+            conn.execute(f"CREATE TABLE {table_name} AS SELECT * FROM temp_df")
+        elif save_mode == 'upsert':
+            # 先删掉库里与新数据同键的旧行，避免重复写入
+            key_match = " AND ".join([f"t.{k} = n.{k}" for k in dedup_keys])
+            conn.execute(f"""
+                DELETE FROM {table_name} t
+                WHERE EXISTS (SELECT 1 FROM temp_df n WHERE {key_match})
+            """)
+            # BY NAME：按列名对齐，避免两表列顺序不一致导致数据错位
+            conn.execute(f"INSERT INTO {table_name} BY NAME SELECT * FROM temp_df")
+        else:  # append
+            conn.execute(f"INSERT INTO {table_name} BY NAME SELECT * FROM temp_df")
+        print(f"{table_name}写入数据：{len(df)} 行（模式={save_mode}）")
     finally:
         conn.close()
+
+
+def table_exists(table_name):
+    """判断表是否存在（不抛异常）"""
+    try:
+        n = read_sql(
+            f"SELECT COUNT(*) FROM information_schema.tables WHERE table_name = '{table_name}'"
+        )
+        return int(n.iloc[0, 0]) > 0
+    except Exception:
+        return False
 
 def _normalize_imported_factor_df(df, factor_column='factor'):
     # 1. 校验列名

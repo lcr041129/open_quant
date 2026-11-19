@@ -8,6 +8,7 @@ from tqdm import tqdm
 
 from joblib import Parallel, delayed
 import os
+import threading
 from quant_infra import db_utils
 from quant_infra.const import *
 from pathlib import Path
@@ -16,6 +17,20 @@ from pathlib import Path
 # Tushare配置，请确保在环境变量中设置了TS_TOKEN（相关流程请自行ai，或在此处直接输入token）。
 token = os.getenv('TS_TOKEN')
 
+# ---- 全局限流器：所有线程共用一个时间戳，保证两次请求之间有最小间隔 ----
+_api_lock = threading.Lock()
+_last_call_ts = [0.0]
+
+
+def _throttle():
+    """线程安全的请求节流，替代原来每个 worker 各自 sleep 的做法"""
+    with _api_lock:
+        wait = API_MIN_INTERVAL - (time.time() - _last_call_ts[0])
+        if wait > 0:
+            time.sleep(wait)
+        _last_call_ts[0] = time.time()
+
+
 def _get_pro_client():
     if not token:
         raise RuntimeError('未找到TS_TOKEN环境变量，请先配置后再运行。')
@@ -23,6 +38,87 @@ def _get_pro_client():
     return ts.pro_api(token)
 
 # ====================  数据获取函数  ====================
+def get_ins_history(index_code, start_date='20160101', end_date=None, force=False):
+    """
+    【2026-11 新增】拉取指数的**历史成分股**（point-in-time），按月采样。
+
+    为什么需要：`get_ins()` 只能拿到"最近一个月"的成分股，用它去回溯 2016 年，
+    等于用今天的成分股做历史回测 —— 这叫幸存者偏差，会让结果偏乐观。
+
+    返回：
+        DataFrame[trade_date, con_code]，每个月的成分股快照（trade_date 为该月采样日）
+        若拉取失败（无权限/网络问题）返回 None，调用方应退回旧行为并打印警告
+    """
+    path = Path(BASIC_INFO_PATH) / f'{index_code}_ins_history.csv'
+    if path.exists() and not force:
+        try:
+            df = pd.read_csv(path, dtype={'trade_date': str, 'con_code': str})
+            if not df.empty:
+                return df
+        except Exception:
+            pass
+
+    pro = _get_pro_client()
+    end_date = end_date or datetime.now().strftime('%Y%m%d')
+    months = pd.period_range(
+        pd.to_datetime(start_date, format='%Y%m%d'),
+        pd.to_datetime(end_date, format='%Y%m%d'), freq='M')
+
+    frames, fail = [], 0
+    for m in tqdm(months, desc=f'拉取 {index_code} 历史成分股'):
+        try:
+            _throttle()
+            tmp = pro.index_weight(index_code=index_code, trade_date=m.strftime('%Y%m'))
+            if tmp is not None and not tmp.empty:
+                snap = tmp[['trade_date', 'con_code']].copy()
+                snap['snapshot_month'] = m.strftime('%Y%m')
+                frames.append(snap)
+            fail = 0
+        except Exception as e:
+            fail += 1
+            if fail >= 3:      # 连续失败说明没有权限，直接放弃，不要卡住整条流水线
+                print(f'⚠️ 拉取历史成分股失败（可能是积分权限不足）：{e}')
+                return None
+
+    if not frames:
+        return None
+
+    df = pd.concat(frames, ignore_index=True).drop_duplicates(subset=['snapshot_month', 'con_code'])
+    Path(BASIC_INFO_PATH).mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False)
+    print(f'{index_code} 历史成分股已保存：{len(df)} 行 → {path}')
+    return df
+
+
+def get_pit_members(index_code, start_date='20160101', end_date=None):
+    """
+    【2026-11 新增】把历史成分股快照展开成"每月一份、缺失月份用上个月顺延"的名单。
+    返回 DataFrame[ym, ts_code]（ym 形如 '201601'），可直接用于按日期过滤样本。
+    拿不到历史数据时返回 None（调用方应退回旧口径并给出警告）。
+    """
+    hist = get_ins_history(index_code, start_date=start_date, end_date=end_date)
+    if hist is None or hist.empty:
+        return None
+
+    hist = hist.copy()
+    hist['ym'] = hist['snapshot_month'].astype(str).str[:6]
+    snap = {ym: set(g['con_code'].astype(str)) for ym, g in hist.groupby('ym')}
+
+    months = sorted(snap.keys())
+    full_months = pd.period_range(
+        pd.Period(months[0] + '01', freq='M'),
+        pd.Period(months[-1] + '01', freq='M'), freq='M'
+    ).strftime('%Y%m').tolist()
+
+    filled, last = {}, None
+    for ym in full_months:
+        last = snap.get(ym, last)      # 该月无快照则沿用上月名单
+        filled[ym] = last or set()
+
+    rows = [(ym, code) for ym, codes in filled.items() for code in codes]
+    return pd.DataFrame(rows, columns=['ym', 'ts_code'])
+
+
 def get_ins(index_code):
     """获取指数成分股并保存，tushare接口只能获取最近一个月的成分股数据，所以这里自动计算上个月的日期范围"""
     today = datetime.now()
@@ -61,10 +157,17 @@ def fetch_bar_by_single_date(date):  ## 增加重试机制，避免偶尔的网�
     for i in range(4):  # 最多重试4次
         try:
             pro = _get_pro_client()
+            _throttle()
             df = pro.daily(trade_date=date)
             if df is not None:
-                df = df[df['pct_chg'].abs() < 35]  # 过滤掉涨跌幅超过35%的异常数据
-                time.sleep(0.8) # 基础积分建议增加睡眠时间
+                # 【2026-11 修订】不再删除 |pct_chg| >= 35% 的行。
+                # 原因：新股首日（主板 +44%）、科创板/创业板首日不限涨跌幅、北交所 ±30%，
+                # 这些都是合法行情；删行会让"高波动股票"的极端日凭空消失，
+                # 而 spec_vol 研究的就是波动率，等于把因子原料削掉一块。
+                # 这里只做标记，异常值交给下游按截面缩尾处理。
+                df = df.copy()
+                df['is_extreme'] = df['pct_chg'].abs() >= 35
+                time.sleep(0.2)
                 return df
         except Exception as e:
             if "最多访问" in str(e): # 如果是频率限制，多睡一会儿.睡满一分钟后再试（4*15秒）
@@ -77,9 +180,10 @@ def fetch_basic_by_single_date(date):  ## 增加重试机制，避免偶尔的�
     for i in range(4):  # 最多重试4次
         try:
             pro = _get_pro_client()
+            _throttle()
             df = pro.daily_basic(trade_date=date)
             if df is not None:
-                time.sleep(1.5) # 基础积分建议增加睡眠时间
+                time.sleep(0.3)
                 return df
         except Exception as e:
             if "最多访问" in str(e): # 如果是频率限制，多睡一会儿.睡满一分钟后再试（4*15秒）
@@ -104,17 +208,21 @@ def get_data_by_date(single_function, table_name):
         return 
 
     print(f"正在下载从{(dates_to_download)[0]}到{(dates_to_download)[-1]}的数据")
-    
-    results = Parallel(n_jobs=-1)(
+
+    # 【2026-11 修订】下载是 I/O 密集型，用线程即可（进程会额外 pickle 大量 DataFrame）；
+    # 并发数受 DATA_N_JOBS 限制，且每次请求都过 _throttle()，避免被 Tushare 限流。
+    results = Parallel(n_jobs=DATA_N_JOBS, prefer="threads")(
         delayed(single_function)(date) for date in tqdm(dates_to_download, desc="下载进度"))
-    
+
     # 筛选出非空的数据
     all_df_list = [df for df in results if df is not None and not df.empty]
-    
+
     if all_df_list:
         new_data = pd.concat(all_df_list, ignore_index=True)
         new_data.sort_values(by=['trade_date', 'ts_code'], ascending=False, inplace=True)
-        db_utils.write_to_db(new_data, table_name, save_mode='append')
+        # 【2026-11 修订】upsert：重跑同一段日期不会产生重复行
+        db_utils.write_to_db(new_data, table_name, save_mode='upsert',
+                             dedup_keys=['ts_code', 'trade_date'])
 def get_stock_data_by_date():
     """获取股票日频数据"""
     get_data_by_date(fetch_bar_by_single_date, table_name='stock_bar')

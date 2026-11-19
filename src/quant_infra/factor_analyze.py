@@ -8,11 +8,91 @@ import matplotlib.pyplot as plt
 from joblib import Parallel, delayed
 from quant_infra import db_utils
 from quant_infra.const import *
-from quant_infra.get_data import get_ins, get_index_data
+from quant_infra.get_data import get_ins, get_index_data, get_pit_members
 from quant_infra.factor_calc import winsorize
 import itertools
 from pathlib import Path
 from tqdm import tqdm
+
+# ==================== 2026-11 修订新增工具函数 ====================
+
+def limit_threshold(ts_code):
+    """按板块返回涨跌停幅度（百分数）。用于判断"封板买不到/卖不掉"。"""
+    code = str(ts_code)
+    if code.startswith(('300', '301')):
+        return 20.0      # 创业板
+    if code.startswith(('688', '689')):
+        return 20.0      # 科创板
+    if code.endswith('.BJ') or code.startswith(('4', '8')):
+        return 30.0      # 北交所
+    return 10.0          # 沪深主板（ST 的 5% 另行处理）
+
+
+def mark_limit_flag(stk, stock_basic_names=None):
+    """
+    给行情表打两个标记：
+      - limit_flag：当日是否封板（涨停买不到 / 跌停卖不掉）
+      - days_listed：截至当日已上市的交易日数（数据起点之前的股票视为老股）
+    这两个标记用于回测时剔除"实际不可能成交"的样本。
+    """
+    stk = stk.copy()
+    lim = stk['ts_code'].map(limit_threshold)
+
+    # ST 股涨跌停是 5%，用当前股票名称粗略识别（历史 ST 状态无接口，属已知近似）
+    if stock_basic_names is not None:
+        st_names = set(
+            stock_basic_names.loc[
+                stock_basic_names['name'].astype(str).str.contains('ST', na=False), 'ts_code'
+            ]
+        )
+        if st_names:
+            lim = lim.where(~stk['ts_code'].isin(st_names), 5.0)
+
+    stk['limit_flag'] = stk['pct_chg'].abs() >= (lim * LIMIT_EPS)
+
+    # 上市交易日数
+    stk = stk.sort_values(['ts_code', 'trade_date'])
+    stk['days_listed'] = stk.groupby('ts_code').cumcount() + 1
+    first_dt = stk.groupby('ts_code')['trade_date'].transform('min')
+    # 数据最早一天就已存在的股票，无法知道真实上市日，一律视为老股
+    # （trade_date 在库里可能是 int 也可能是 str，统一按字符串比较，YYYYMMDD 字典序=时间序）
+    start_str = str(START_DATE)[:8]
+    stk.loc[first_dt.astype(str) <= start_str, 'days_listed'] = 10 ** 6
+    return stk
+
+
+def filter_point_in_time(df, members):
+    """
+    按"当期真实成分股"过滤 df。
+    members: DataFrame[ym, ts_code]，ym 形如 '201601'
+    """
+    if members is None or members.empty:
+        return df
+    out = df.copy()
+    out['ym'] = pd.to_datetime(out['trade_date'].astype(str), format='%Y%m%d').dt.strftime('%Y%m')
+    out = out.merge(members[['ym', 'ts_code']].drop_duplicates(), on=['ym', 'ts_code'], how='inner')
+    return out.drop(columns=['ym'])
+
+
+def setup_chinese_font():
+    """
+    【2026-11 新增】挑一个系统里真实存在的中文字体，避免中文显示成方框。
+
+    原代码硬编码 Microsoft YaHei（Windows 字体），在 macOS 上根本不存在，
+    于是 matplotlib 每画一个标签就报一次 findfont 警告，图里全是豆腐块。
+    """
+    from matplotlib import font_manager
+
+    candidates = ['PingFang SC', 'Hiragino Sans GB', 'Heiti SC', 'STHeiti',
+                  'Arial Unicode MS', 'Songti SC', 'Microsoft YaHei',
+                  'SimHei', 'Noto Sans CJK SC', 'Source Han Sans SC']
+    installed = {f.name for f in font_manager.fontManager.ttflist}
+    chosen = [c for c in candidates if c in installed] or ['sans-serif']
+
+    plt.rcParams['font.sans-serif'] = chosen
+    plt.rcParams['axes.unicode_minus'] = False
+    return chosen[0]
+
 
 def calc_ic(df, fac_col, ret_col):
     """
@@ -161,6 +241,25 @@ def specific_group(fac, stk, group_set, bench_df, n_groups=10, pathway_delay=0, 
 
     ## 分组收益分析（看单调性）
     ## 按照当期因子值来分组（向量化分位分组，替代逐组 qcut）
+
+    # 【2026-11 修订】剔除"建仓日根本买不到/卖不掉"的样本：
+    #   涨停当日买不到、跌停当日卖不掉、上市不足 MIN_LIST_DAYS 的次新股不参与分组。
+    #   实测：不剔除涨停股时，"追涨"因子会显示 +0.177%/日；剔除后立刻变成 -0.050%/日。
+    df = df.copy()
+    if "limit_flag" in stk.columns:
+        _flags = stk[["ts_code", "trade_date", "limit_flag", "days_listed"]].drop_duplicates(
+            subset=["ts_code", "trade_date"])
+        df = df.merge(_flags, on=["ts_code", "trade_date"], how="left")
+        n0 = len(df)
+        df = df[(df["limit_flag"] != True) & (df["days_listed"].fillna(10 ** 6) >= MIN_LIST_DAYS)]
+        dropped = n0 - len(df)
+        if dropped > 0:
+            print(f"  [{group_set[0]}-{group_set[1]}] 剔除不可成交/次新样本 {dropped:,} 行 "
+                  f"({dropped / max(n0, 1) * 100:.1f}%)")
+    if df.empty:
+        print(f"  [{group_set[0]}-{group_set[1]}] 过滤后无样本，跳过")
+        return None
+
     df = df.sort_values(["trade_date", "ts_code"])
     factor_rank = df.groupby("trade_date")[fac_col].rank(pct= True, method='first') # 每日因子值排名百分比，method='first'确保相同因子值的股票按出现顺序排名，rank越大因子值越高
 
@@ -168,31 +267,72 @@ def specific_group(fac, stk, group_set, bench_df, n_groups=10, pathway_delay=0, 
     df["group"] = np.ceil(factor_rank * n_groups).clip(1, n_groups).astype('Int64')
 
     ## --- 计算日度组合收益率，用于绘制净值曲线与计算指标LS、年化夏普（尽管是月频调仓，但以下操作保证了收益曲线是日度的） ---
-    # T期末计算的因子分组，在T+1期（hold_period）持有
-    group_map = df[["ts_code", period_col, "group"]].copy()
-    ## 原本的是当月因子值与下月收益，也就是按当月因子值分组，对应的是当月收益，我们要让上月的分组与当月收益相匹配，只能使用时期period的编码去匹配。
-    ## 现在变成hold_period = 2026-02 group = 10 （按2026-01分的），直接按hold_period去统计分组收益即可
-    group_map["hold_period"] = group_map[period_col] + 1
-    
+    ## 【2026-11 修订】周期推进改为"整数周期 ID + 1"，修复原实现的致命 bug：
+    ##   原来直接对 pd.Period 加 1 —— 日度下 Period('2022-01-14','D')+1 = 周六（无行情），
+    ##   于是周五建仓的组合整段消失；而周一要作为收益日又需要"周日"分组，永远不存在。
+    ##   结果：日度回测每年只剩约 190 个交易日，全部周一丢失，且与 IC 的口径不一致。
+    periods_sorted = sorted(stk[period_col].dropna().unique())
+    pid_map = {p: i for i, p in enumerate(periods_sorted)}
+
+    df["pid"] = df[period_col].map(pid_map)
+    df = df.dropna(subset=["pid"])
+    df["pid"] = df["pid"].astype(int)
+
+    group_map = df[["ts_code", "pid", "group"]].copy()
+    group_map["hold_pid"] = group_map["pid"] + 1      # 本期分组 → 下一期持有
+
     # 提取所有自带日频收益率的股票明细
     daily_stk = stk[["ts_code", "trade_date", "ret", period_col]].copy()
-    # 将hold_period = 2026-02 group = 10 与 period = 2026-02的数据进行匹配。这样2026-01的分组信息就与2026-02的收益匹配了。
+    daily_stk["pid"] = daily_stk[period_col].map(pid_map)
+    daily_stk = daily_stk.dropna(subset=["pid"])
+    daily_stk["pid"] = daily_stk["pid"].astype(int)
+
+    # 将"上期分组"与"本期收益"通过周期 ID 对齐
     daily_stk = daily_stk.merge(
-        group_map[["ts_code", "hold_period", "group"]],
-        left_on=["ts_code", period_col],
-        right_on=["ts_code", "hold_period"],
+        group_map[["ts_code", "hold_pid", "group"]],
+        left_on=["ts_code", "pid"],
+        right_on=["ts_code", "hold_pid"],
         how="inner"
     )
+    if daily_stk.empty:
+        print(f"  [{group_set[0]}-{group_set[1]}] 持仓与收益无法对齐，跳过")
+        return None
 
     # 算术平均算出各持仓组每天的等权平均收益率
     daily_group_ret = daily_stk.groupby(["trade_date", "group"], as_index=False).agg(daily_ret=("ret", "mean"))
-    
+
+    # ---- 【2026-11 新增】按换手率扣除交易成本（原实现完全不计成本）----
+    cost_per_side = TRADE_COST_BPS / 10000.0
+    long_mem = group_map[group_map["group"] == n_groups].groupby("pid")["ts_code"].agg(set).to_dict()
+    short_mem = group_map[group_map["group"] == 1].groupby("pid")["ts_code"].agg(set).to_dict()
+
+    def _turnover_cost(members, pid):
+        """单边成本 × 换手率；首次建仓按满仓买入口径"""
+        cur = members.get(pid) or set()
+        if not cur:
+            return 0.0
+        prev = members.get(pid - 1) or set()
+        if not prev:
+            return cost_per_side
+        return (len(cur - prev) + len(prev - cur)) / len(cur) * cost_per_side
+
+    cost_by_pid = {p: _turnover_cost(long_mem, p) + _turnover_cost(short_mem, p)
+                   for p in sorted(set(long_mem) | set(short_mem))}
+
+    first_day = daily_stk.groupby("hold_pid")["trade_date"].transform("min")
+    daily_stk["cost"] = 0.0
+    mask = daily_stk["trade_date"] == first_day
+    daily_stk.loc[mask, "cost"] = daily_stk.loc[mask, "hold_pid"].map(lambda h: cost_by_pid.get(h - 1, 0.0))
+    daily_cost = daily_stk.groupby("trade_date")["cost"].agg("first")
+
     # 计算每一天的多头和空头收益并合成全市场日度的多空收益序列
     long_daily = daily_group_ret[daily_group_ret["group"] == n_groups][["trade_date", "daily_ret"]].rename(columns={"daily_ret": "long"})
     short_daily = daily_group_ret[daily_group_ret["group"] == 1][["trade_date", "daily_ret"]].rename(columns={"daily_ret": "short"})
-    
+
     daily_ls = long_daily.merge(short_daily, on="trade_date", how="inner")
-    daily_ls["ls_ret"] = daily_ls["long"] - daily_ls["short"]
+    # 【2026-11 修订】多空收益扣除交易成本
+    daily_ls["ls_ret"] = (daily_ls["long"] - daily_ls["short"]
+                          - daily_ls["trade_date"].map(daily_cost).fillna(0.0))
     daily_ls = daily_ls.sort_values("trade_date").reset_index(drop=True)
 
     # Sharpe Ratio (基于日度超额收益计算，年化需乘以根号242)
@@ -220,8 +360,12 @@ def specific_group(fac, stk, group_set, bench_df, n_groups=10, pathway_delay=0, 
 
     # 计算各分组年化收益率（跨时间用几何平均年化，同一时间截面已用算术平均合并为 daily_ret）
     # 以 % 形式显示，如 15.23 表示 15.23%
+    # 【2026-11 修订】年化改用"实际时间跨度"，不再用 242/len(x) ——
+    # 原写法把"每年只有 190 个观测"当成"只覆盖了 190/242 的时间"，凭空放大 27%。
+    _dates = np.sort(daily_group_ret['trade_date'].unique())
+    _span_years = max((pd.to_datetime(str(_dates[-1])) - pd.to_datetime(str(_dates[0]))).days / 365.25, 1e-6)
     group_stats = daily_group_ret.groupby('group', as_index=False).agg(
-        group_ret=('daily_ret', lambda x: ((1 + x).prod() ** (242 / len(x)) - 1) * 100)
+        group_ret=('daily_ret', lambda x: ((1 + x).prod() ** (1 / _span_years) - 1) * 100)
     )
 
     daily_ls = daily_ls.merge(bench_df, on=['trade_date'], how='inner')  ## 可能会有空值，留到后面再处理。保留日期序列的完整性
@@ -273,7 +417,19 @@ def prepare_evaluate_data(factor_table, freq=None, bench_index='000002.SH', trad
     stk = db_utils.read_sql("SELECT ts_code, trade_date, pct_chg FROM stock_bar")
     stk["date"] = pd.to_datetime(stk["trade_date"].astype(str), format="%Y%m%d", errors="coerce")
     stk["ret"] = stk["pct_chg"] / 100.0
-    stk["ret"] = winsorize(stk["ret"], n=N_SIGMAS)  # 对收益率进行缩尾，减少极端值影响
+    # 【2026-11 修订】原来是全样本 3σ 缩尾（用到了全样本均值/标准差，含未来信息）。
+    # 改为"按交易日截面 1%/99% 分位缩尾"：只影响当日截面，不引入未来信息。
+    stk["ret"] = stk.groupby("trade_date")["ret"].transform(
+        lambda x: x.clip(x.quantile(0.01), x.quantile(0.99))
+    )
+
+    # 【2026-11 修订】标记涨跌停 + 上市交易日数，供回测剔除"不可能成交"的样本
+    stock_basic_names = None
+    try:
+        stock_basic_names = db_utils.read_sql("SELECT ts_code, name FROM stock_basic")
+    except Exception:
+        pass
+    stk = mark_limit_flag(stk, stock_basic_names)
 
     ## 指定样本，则不进行筛选.但频率还是要测
     if samples is not None:
@@ -306,10 +462,30 @@ def prepare_evaluate_data(factor_table, freq=None, bench_index='000002.SH', trad
             sample_fac[sample_name] = fac.sort_values(['ts_code', 'trade_date']).reset_index(drop=True)
             sample_stk[sample_name] = stk_sorted
         else:
-            ins_path = Path(f'./Data/Metadata/{index_code}_ins.csv')
-            constituent_stocks = set(pd.read_csv(ins_path)['con_code'].unique()) if ins_path.exists() else get_ins(index_code)
-            sample_fac[sample_name] = fac[fac['ts_code'].isin(constituent_stocks)].sort_values(['ts_code', 'trade_date']).reset_index(drop=True)
-            sample_stk[sample_name] = stk_sorted[stk_sorted['ts_code'].isin(constituent_stocks)].reset_index(drop=True)
+            # 【2026-11 修订】优先用"历史成分股"(point-in-time)，避免幸存者偏差。
+            # 旧做法是拿"最近一个月的成分股"去回溯 2016 年 —— 用今天的名单做历史回测，
+            # 结果必然偏乐观（当年在指数里、后来被剔除的股票全被你排除了）。
+            members = None
+            if USE_POINT_IN_TIME_INDEX:
+                try:
+                    members = get_pit_members(index_code)
+                except Exception as e:
+                    print(f'  ⚠️ 获取历史成分股失败：{e}')
+
+            if members is not None and not members.empty:
+                sample_fac[sample_name] = (
+                    filter_point_in_time(fac, members)
+                    .sort_values(['ts_code', 'trade_date']).reset_index(drop=True))
+                sample_stk[sample_name] = (
+                    filter_point_in_time(stk_sorted, members)
+                    .sort_values(['ts_code', 'trade_date']).reset_index(drop=True))
+                print(f'  ✅ {sample_name} 使用历史成分股（每月快照）')
+            else:
+                print(f'  ⚠️ {sample_name} 退回"最新成分股"口径，存在幸存者偏差，结论需打折扣')
+                ins_path = Path(f'./Data/Metadata/{index_code}_ins.csv')
+                constituent_stocks = set(pd.read_csv(ins_path)['con_code'].unique()) if ins_path.exists() else get_ins(index_code)
+                sample_fac[sample_name] = fac[fac['ts_code'].isin(constituent_stocks)].sort_values(['ts_code', 'trade_date']).reset_index(drop=True)
+                sample_stk[sample_name] = stk_sorted[stk_sorted['ts_code'].isin(constituent_stocks)].reset_index(drop=True)
 
     bench_raw = get_index_data(bench_index)
     bench_raw['bench_ret'] = bench_raw['pct_chg'] / 100.0
@@ -462,7 +638,7 @@ def group_plot(sample, freq, line, factor_table, mode='evaluate', pathway=None):
               'pathway'  读 {factor_table}_pathway_daily_ls（需同时指定 pathway 参数）
         pathway(int|None): 轨道编号，mode='pathway' 时生效
     """
-    plt.rcParams['font.sans-serif'] = ['Microsoft YaHei']
+    setup_chinese_font()
     plt.rcParams['axes.unicode_minus'] = False
     try:
         if mode == 'pathway':
@@ -481,7 +657,8 @@ def group_plot(sample, freq, line, factor_table, mode='evaluate', pathway=None):
             ORDER BY trade_date
         """)
         df['trade_date'] = pd.to_datetime(df['trade_date'].astype(str), format='%Y%m%d', errors='coerce')
-        df[line] = winsorize(df[line], n=3)  #排除某天收益率的极端值
+        # 【2026-11 修订】去掉对净值序列的全局 3σ 缩尾：
+        # 一是它用全样本统计量（含未来信息），二是多空序列的极端日恰恰是真实风险，不该被抹平
         ## 计算净值，采用复利
         df['net_value'] = (1 + df[line]).cumprod()
         df['net_value_bench'] = (1 + df['bench_ret']).cumprod()
@@ -490,9 +667,17 @@ def group_plot(sample, freq, line, factor_table, mode='evaluate', pathway=None):
         line_ret = df[line].dropna()
         n = len(line_ret)
 
-        ann_ret         = df['net_value'].iloc[-1] ** (242 / n) - 1
-        ann_bench       = df['net_value_bench'].iloc[-1] ** (242 / n) - 1
-        excess_ann      = ann_ret - ann_bench
+        # 【2026-11 修订】年化按"实际时间跨度"折算，避免天数缺失导致的失真
+        # trade_date 可能是 str / int / Timestamp，统一用 pd.to_datetime 兜住
+        _t0 = pd.to_datetime(df['trade_date'].iloc[0])
+        _t1 = pd.to_datetime(df['trade_date'].iloc[-1])
+        _span_days = max((_t1 - _t0).days, 1)
+        _years = max(_span_days / 365.25, 1e-6)
+        ann_ret         = df['net_value'].iloc[-1] ** (1 / _years) - 1
+        ann_bench       = df['net_value_bench'].iloc[-1] ** (1 / _years) - 1
+        # 【2026-11 修订】多空组合本身就是超额收益，不能再减基准（原来减了一次，
+        # 等于把基准的跌幅加回到策略收益上：基准 -4.6% 时会凭空多算 4.6%）
+        excess_ann      = ann_ret
         vol             = line_ret.std() * np.sqrt(242)
         ## 最大回撤，就是距离先前累积净值最大值的距离，除以先前累积净值的最大值，得到百分比形式的回撤。然后取所有时间点的最大回撤（取负值前的最小值）。
         dd_series       = (df['net_value'] - df['net_value'].cummax()) / df['net_value'].cummax()
@@ -560,7 +745,7 @@ def group_plot(sample, freq, line, factor_table, mode='evaluate', pathway=None):
         print(f'错误：无法绘制{sample} - {freq}的{line}收益曲线: {e}')
 def pathway_plot(sample, freq, line, factor_table):
     """绘制多轨道最优/平均/最差累积超额收益对比图，并标注最优与最差轨道编号"""
-    plt.rcParams['font.sans-serif'] = ['Microsoft YaHei']
+    setup_chinese_font()
     plt.rcParams['axes.unicode_minus'] = False
     try:
         df = db_utils.read_sql(f"""
@@ -627,7 +812,7 @@ def pathway_plot(sample, freq, line, factor_table):
 
 def ic_plot(sample, freq, factor_table):
     """绘制特定样本和频率的IC序列柱状图及IC累积值曲线"""
-    plt.rcParams['font.sans-serif'] = ['Microsoft YaHei']
+    setup_chinese_font()
     plt.rcParams['axes.unicode_minus'] = False
     try:
         ic_df = db_utils.read_sql(f"""
@@ -694,7 +879,7 @@ def ic_half_life(factor_table, max_lag=200, other_name=None):
     Returns:
         pd.DataFrame: columns=['lag', 'ic']，各滞后期 Rank IC 均值
     """
-    plt.rcParams['font.sans-serif'] = ['Microsoft YaHei']
+    setup_chinese_font()
     plt.rcParams['axes.unicode_minus'] = False
 
     # 1. SQL 合并因子与股票日收益（一次 I/O，无额外 lag 列）

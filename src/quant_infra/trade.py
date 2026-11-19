@@ -14,7 +14,8 @@ from pathlib import Path
 
 from quant_infra import db_utils
 from quant_infra.const import *
-from quant_infra.get_data import get_ins, get_index_data
+from quant_infra.get_data import get_ins, get_index_data, get_pit_members
+from quant_infra.factor_analyze import filter_point_in_time
 from quant_infra.factor_calc import winsorize
 from quant_infra.factor_analyze import group_plot
 
@@ -75,7 +76,10 @@ def simulate_trade(
     stk = db_utils.read_sql("SELECT ts_code, trade_date, pct_chg FROM stock_bar")
     stk["date"] = pd.to_datetime(stk["trade_date"].astype(str), format="%Y%m%d", errors="coerce")
     stk["ret"] = stk["pct_chg"] / 100.0
-    stk["ret"] = winsorize(stk["ret"], n=3)
+    # 【2026-11 修订】原来是对全样本做 3σ 缩尾（用了全样本均值/标准差，含未来信息）。
+    # 改为按交易日截面 1%/99% 分位缩尾。
+    stk["ret"] = stk.groupby("trade_date")["ret"].transform(
+        lambda x: x.clip(x.quantile(0.01), x.quantile(0.99)))
 
     # 构建股票代码：名称映射字典：ts_code → name
     name_df = db_utils.read_sql("SELECT ts_code, name FROM stock_basic")
@@ -107,10 +111,17 @@ def simulate_trade(
     if sample != "全市场":
         ## 保留样本内的股票
         index_code = INDEX_NAME_TO_CODE[sample]
-        ins_path = Path(f"./Data/Metadata/{index_code}_ins.csv")
-        constituent_stocks = set(pd.read_csv(ins_path)["con_code"].unique()) if ins_path.exists()  else get_ins(index_code)
-        fac = fac[fac["ts_code"].isin(constituent_stocks)]
-        stk = stk[stk["ts_code"].isin(constituent_stocks)]
+        members = get_pit_members(index_code) if USE_POINT_IN_TIME_INDEX else None
+        if members is not None and not members.empty:
+            fac = filter_point_in_time(fac, members)
+            stk = filter_point_in_time(stk, members)
+            print(f"  ✅ {sample} 使用历史成分股（每月快照）")
+        else:
+            print(f"  ⚠️ {sample} 退回最新成分股口径，存在幸存者偏差")
+            ins_path = Path(f"./Data/Metadata/{index_code}_ins.csv")
+            constituent_stocks = set(pd.read_csv(ins_path)["con_code"].unique()) if ins_path.exists()  else get_ins(index_code)
+            fac = fac[fac["ts_code"].isin(constituent_stocks)]
+            stk = stk[stk["ts_code"].isin(constituent_stocks)]
 
     all_holdings = []
     print("开始生成调仓数据...")
@@ -126,10 +137,17 @@ def simulate_trade(
     fac_last = fac_last.sort_values([period_col, "factor"],ascending=[True, is_ascending]).reset_index(drop=True)
 
     holdings = {}  # 关于 hold_period (Period):list[ts_code]的映射关系
+    # 【2026-11 修订】不再用 period + 1（日度会对到"明天/周六"这种不存在的周期），
+    # 改成在"实际存在的周期序列"上取下一个，三种频率通用。
+    _periods = sorted(fac_last[period_col].dropna().unique())
+    _next_of = {p: _periods[i + 1] for i, p in enumerate(_periods[:-1])}
+
     for period, group in fac_last.groupby(period_col):
         selected = group.head(n_top)["ts_code"].tolist()
 
-        hold_period = period + 1
+        hold_period = _next_of.get(period)
+        if hold_period is None:
+            continue          # 最后一个周期没有"下一期"，跳过
         holdings[hold_period] = selected
 
         all_holdings.append(
@@ -199,9 +217,9 @@ def compute_portfolio_daily_ret(stk_df, holdings, period_col, commission_rate, s
             return None
         curr_set = set(curr_codes)
 
-        # 换仓成本：直接用 holdings[period-1] 获取上期持仓
-        prev_period = hp - 1
-        prev_codes = holdings.get(prev_period, [])
+        # 【2026-11 修订】按"索引"取上一期，而不是 hp - 1：
+        # 原写法在日度下会减到周末/节假日（不存在的周期），从而误判为"首次建仓"、少扣卖出成本
+        prev_codes = holdings[sorted_periods[i - 1]] if i > 0 else []
         if not prev_codes:  # 首次建仓：仅买入成本
             cost = 1.0 * one_way_cost
         else:

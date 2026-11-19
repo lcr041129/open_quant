@@ -4,6 +4,7 @@ import os
 from joblib import Parallel, delayed
 from tqdm import tqdm
 from quant_infra import db_utils, get_data
+from quant_infra.const import *   # 2026-11 新增：BETA_WINDOW / BETA_MIN_OBS 等参数
 from datetime import datetime, timedelta
 
 #按日期计算定价因子   
@@ -87,7 +88,9 @@ def compute_pricing_factors():
     df = df.sort_values(['ts_code', 'trade_date']).reset_index(drop=True)
     # 1. 先计算出每只股票每个月唯一的指标（月度表）
     monthly_df = df.groupby(['ts_code', 'year_month']).agg({
-        'pct_chg': 'sum',
+        # 【2026-11 修订】月收益改为复利累乘：原来直接 sum 日涨跌幅，
+        # 在高波动月份会系统性低估/高估真实月度收益（差额是二阶项，但没理由留着）
+        'pct_chg': lambda x: ((1 + x / 100.0).prod() - 1) * 100,
         'total_mv': 'last',
         'pb': 'last'
     }).reset_index()
@@ -110,6 +113,12 @@ def compute_pricing_factors():
     df.dropna(subset=['month_ret', 'month_mv', 'month_pb'], inplace=True)
     ## 只保留需要更新的列，防止后续在月内写入重复的列
     df = df[df['trade_date'].isin(dates_to_download)]
+
+    # 【2026-11 修复】行情可能还没更新到"今天"（比如晚上跑，Tushare 当天数据尚未入库），
+    # 此时过滤后 df 为空，后面 dropna 会因为取不到列名而抛 KeyError。
+    if df.empty:
+        print('⚠️ 没有可算的行情数据（stock_bar 可能还没更新到今天），跳过定价因子计算')
+        return
     # 5.按交易日分组，并行计算每个交易日的定价因子
     daily_groups = list(df.groupby('trade_date'))
     
@@ -123,53 +132,107 @@ def compute_pricing_factors():
         
     # 输出结果
     result_df = pd.DataFrame(pricing_factors)
+    if result_df.empty:
+        print('⚠️ 本次没有生成任何定价因子，跳过写入')
+        return
     result_df = result_df.dropna(subset=['MKT', 'SMB', 'HML', 'UMD'])  # 过滤掉因子值为NaN的行
     # 将结果写入数据库
     db_utils.write_to_db(result_df, 'pricing_factors', save_mode='append')
     return 
 
 def calc_single_beta(ts_code, stock_df):
-    """计算单只股票的beta系数 - 用全历史数据做回归（日收益率y = 截距 + MKT/SMB/HML/UMD）"""
+    """
+    【2026-11 修订】计算单只股票的 beta 历史，严禁使用未来数据。
+
+    原实现用"全历史"做一次回归 —— 2020 年的 beta 里包含了 2026 年的信息，
+    这是典型的前视偏差，会让残差（进而让特质波动率）被未来污染。
+
+    新实现：
+      - 每个重估点 i 只用 [i-window, i) 区间（左闭右开，不含当日）的数据
+      - 历史不足 window 时用"扩展窗口"（仍然只用过去数据，不用未来）
+      - 每隔 BETA_REFIT_EVERY 个交易日重估一次，写成 (ts_code, as_of) 的时间序列
+
+    Returns:
+        list[dict]，每条含 as_of（该 beta 从哪天开始生效）与各因子暴露
+    """
     try:
-        if len(stock_df) < 220:  # 至少需要220个交易日
-            return
-                 
-        # 用单只股票的所有历史数据做回归
-        X_full = np.column_stack([np.ones(len(stock_df)), stock_df[['MKT', 'SMB', 'HML', 'UMD']].to_numpy()])
-        y_full = stock_df['pct_chg'].to_numpy()
+        stock_df = stock_df.sort_values('trade_date').reset_index(drop=True)
+        n = len(stock_df)
+        if n < BETA_MIN_OBS:
+            return []
 
-        beta = np.linalg.lstsq(X_full, y_full, rcond=None)[0]
-        # 保存单套beta信息
-        beta_info = {
-            'ts_code': ts_code,
-            'intercept': float(beta[0]),
-            'MKT_beta': float(beta[1]),
-            'SMB_beta': float(beta[2]),
-            'HML_beta': float(beta[3]),
-            'UMD_beta': float(beta[4]),
-            'update_date': datetime.now().strftime('%Y%m%d')
-        }
+        cols = ['MKT', 'SMB', 'HML', 'UMD']
+        recs = []
+        for i in range(BETA_MIN_OBS, n, BETA_REFIT_EVERY):
+            lo = 0 if i < BETA_WINDOW else i - BETA_WINDOW  # 不足窗口则扩展窗口
+            hist = stock_df.iloc[lo:i]                      # 关键：不含第 i 天
+            if len(hist) < BETA_MIN_OBS:
+                continue
+            X = np.column_stack([np.ones(len(hist)), hist[cols].to_numpy(dtype=float)])
+            y = hist['pct_chg'].to_numpy(dtype=float)
+            beta = np.linalg.lstsq(X, y, rcond=None)[0]
+            recs.append({
+                'ts_code': ts_code,
+                'as_of': int(stock_df['trade_date'].iloc[i]),
+                'intercept': float(beta[0]),
+                'MKT_beta': float(beta[1]),
+                'SMB_beta': float(beta[2]),
+                'HML_beta': float(beta[3]),
+                'UMD_beta': float(beta[4]),
+            })
+        return recs
 
-        return beta_info
-        
     except Exception as e:
         # 保持并行任务不中断，但输出最小必要信息便于排查
         print(f"calc_single_beta 失败: ts_code={ts_code}, error={type(e).__name__}: {e}")
-        return None
+        return []
 
-def calc_single_resid(code, stock_df):
+
+def calc_single_resid(code, stock_df, beta_hist):
+    """
+    【2026-11 修订】按 as_of 做"向后对齐"的 beta 匹配，再用当日 beta 算残差。
+
+    即：第 t 天只能用 as_of <= t 的、最近一次重估出来的 beta。
+    """
     try:
-        X_full = np.column_stack([np.ones(len(stock_df)), stock_df[['MKT', 'SMB', 'HML', 'UMD']].to_numpy()])
-        y_full = stock_df['pct_chg'].to_numpy()
+        if beta_hist is None or len(beta_hist) == 0:
+            return pd.DataFrame()
 
-        # 单只股票在该分组内应只有一套 beta，取首行并转为 1D 向量
-        # to_numpy一行时就转为向量，如果是多行就保持二维
-        beta_vec = stock_df[['intercept', 'MKT_beta', 'SMB_beta', 'HML_beta', 'UMD_beta']].iloc[0].to_numpy(dtype=float)
-        y_hat = X_full @ beta_vec
-        stock_df['resid'] = y_full - y_hat
-        return stock_df[['ts_code', 'trade_date', 'resid']]
+        df = stock_df.sort_values('trade_date').reset_index(drop=True).copy()
+
+        # 【2026-11 修复】库里 stock_bar.trade_date 是"字符串"(VARCHAR)，
+        # 而 as_of 是整数，merge_asof 要求两侧同类型，否则报
+        # "Incompatible merge dtype ... both sides must have numeric dtype"。
+        # 这里统一转成 int64 再合并，合并完把临时列删掉。
+        df['_td'] = pd.to_numeric(df['trade_date'], errors='coerce')
+        df = df.dropna(subset=['_td'])
+        if df.empty:
+            return pd.DataFrame()
+        df['_td'] = df['_td'].astype('int64')
+
+        bh = beta_hist.copy()
+        bh['_asof'] = pd.to_numeric(bh['as_of'], errors='coerce')
+        bh = bh.dropna(subset=['_asof'])
+        if bh.empty:
+            return pd.DataFrame()
+        bh['_asof'] = bh['_asof'].astype('int64')
+        bh = bh.sort_values('_asof')[['_asof', 'intercept', 'MKT_beta', 'SMB_beta', 'HML_beta', 'UMD_beta']]
+
+        # merge_asof：为每个交易日找"不晚于该日"的最近一条 beta
+        merged = pd.merge_asof(df, bh, left_on='_td', right_on='_asof', direction='backward')
+        merged = merged.dropna(subset=['MKT_beta'])
+        if merged.empty:
+            return pd.DataFrame()
+
+        X = np.column_stack([
+            np.ones(len(merged)),
+            merged[['MKT', 'SMB', 'HML', 'UMD']].to_numpy(dtype=float),
+        ])
+        beta_mat = merged[['intercept', 'MKT_beta', 'SMB_beta', 'HML_beta', 'UMD_beta']].to_numpy(dtype=float)
+        y = merged['pct_chg'].to_numpy(dtype=float)
+        merged['resid'] = y - np.einsum('ij,ij->i', X, beta_mat)
+        return merged[['ts_code', 'trade_date', 'resid']]  # _td / _asof 不参与输出
     except Exception as e:
-        # 返回空结果避免中断整体流程，同时保留错误上下文
         print(f"calc_single_resid 失败: ts_code={code}, error={type(e).__name__}: {e}")
         return pd.DataFrame()
 
@@ -184,16 +247,7 @@ def calc_resid():
     if not dates_to_download:
         print("残差数据已是最新")
         return
-    # ========== 检查是否已有beta系数 ==========
-    existing_betas = False
-    try:
-        count = db_utils.read_sql("SELECT Count(*) FROM stock_betas").squeeze()
-        if count > 5000:
-            existing_betas = True
-    except Exception:
-        print('未找到已有beta数据')
-        existing_betas = False
-    
+
     # 把定价因子和股票日线数据合并在一起，减少后续计算时的重复读取和合并 
     query = f"""
     SELECT b.ts_code, b.trade_date, b.pct_chg, p.MKT, p.SMB, p.HML, p.UMD
@@ -207,43 +261,76 @@ def calc_resid():
     
     # **过滤掉定价因子为NaN的行**
     df = df.dropna(subset=['pct_chg', 'MKT', 'SMB', 'HML', 'UMD'])
-    
-    ## 如果本地没有beta，就先计算出beta并保存到数据库，后续计算因子时就可以直接读取beta了
-    if not existing_betas:
-        # 计算beta
-        # 按股票代码分组
-        groups = df.groupby('ts_code')
-        # 在 Parallel 中直接使用迭代器
-        beta_results = Parallel(n_jobs=-1)(
-            delayed(calc_single_beta)(code, stock_df) 
-            for code, stock_df in groups
+    if df.empty:
+        print('没有可用于计算残差的数据')
+        return
+
+    # ==================== 2026-11 修订：beta 改为滚动/扩展窗口 ====================
+    # 原实现：只在首次运行时算一次全样本 beta，之后永久复用（count > 5000 就跳过）。
+    # 问题：1) 首次计算用了全历史 → 前视偏差；2) 之后永不更新 → 新旧数据口径不一致。
+    # 现在：每次都按因果窗口重算完整 beta 历史（约几分钟），保证全样本口径一致。
+    # 是否真的需要重算 beta：
+    #   - 表不存在 → 必须算
+    #   - BETA_FULL_REBUILD=True → 强制算
+    #   - 已有 beta 太旧（超过 BETA_MAX_AGE_DAYS 天）→ 重算
+    #   - 否则复用（日常增量更新时省下 20-40 分钟）
+    need_beta = True
+    try:
+        if (not BETA_FULL_REBUILD) and db_utils.table_exists('stock_betas'):
+            _last = db_utils.read_sql("SELECT MAX(as_of) AS m FROM stock_betas").iloc[0, 0]
+            if _last is not None:
+                _gap = (pd.to_datetime(str(int(dates_to_download[-1])), format='%Y%m%d')
+                        - pd.to_datetime(str(int(_last)), format='%Y%m%d')).days
+                need_beta = _gap > BETA_MAX_AGE_DAYS
+                if not need_beta:
+                    print(f'复用已有 beta（最新 as_of={_last}，距今 {_gap} 天），跳过重算')
+    except Exception as _e:
+        print(f'beta 状态检查失败，将重算：{_e}')
+
+    if need_beta:
+        print('开始重算滚动 beta（只用历史数据，不含未来）...')
+        # beta 需要更长的历史，这里单独取全量数据（不受 dates_to_download 限制）
+        beta_src = db_utils.read_sql("""
+            SELECT b.ts_code, b.trade_date, b.pct_chg, p.MKT, p.SMB, p.HML, p.UMD
+            FROM stock_bar b
+            INNER JOIN pricing_factors p ON b.trade_date = p.trade_date
+            WHERE p.MKT IS NOT NULL
+            ORDER BY b.ts_code, b.trade_date
+        """)
+        beta_src = beta_src.dropna(subset=['pct_chg', 'MKT', 'SMB', 'HML', 'UMD'])
+
+        beta_lists = Parallel(n_jobs=-1)(
+            delayed(calc_single_beta)(code, g) for code, g in beta_src.groupby('ts_code')
         )
-        beta_results = [x for x in beta_results if x is not None]
-        if not beta_results:
-            print('未生成可用beta：样本可能不足（当前阈值>=220）或数据异常')
+        beta_recs = [r for lst in beta_lists for r in lst]
+        if not beta_recs:
+            print('未生成可用 beta：样本可能不足（当前阈值 >= %d）或数据异常' % BETA_MIN_OBS)
             return
-        # 保存beta
-        beta_df = pd.DataFrame(beta_results)
+        beta_df = pd.DataFrame(beta_recs)
         db_utils.write_to_db(beta_df, 'stock_betas', save_mode='replace')
-        
-    
-    # 先合并beta数据至日频，之后计算每日的残差
-    beta_df = db_utils.read_sql("SELECT ts_code, intercept, MKT_beta, SMB_beta, HML_beta, UMD_beta FROM stock_betas")
-    beta_df.dropna(inplace=True)
-    all_df = df.merge(beta_df, on='ts_code', how='left')
-    groups = all_df.groupby('ts_code')
+        print(f'beta 历史已更新：{len(beta_df):,} 条（{beta_df.ts_code.nunique()} 只股票）')
+
+    else:
+        beta_df = db_utils.read_sql(
+            "SELECT ts_code, as_of, intercept, MKT_beta, SMB_beta, HML_beta, UMD_beta FROM stock_betas")
+
+    # 按股票拆成字典，逐股做 merge_asof（按 as_of 向后对齐，绝不使用未来 beta）
+    beta_by_code = {c: g for c, g in beta_df.groupby('ts_code')}
+    groups = df.groupby('ts_code')
 
     resid_results = Parallel(n_jobs=-1)(
-        delayed(calc_single_resid)(code, group_df) 
-    for code, group_df in tqdm(groups, desc='计算残差')
+        delayed(calc_single_resid)(code, group_df, beta_by_code.get(code))
+        for code, group_df in tqdm(groups, desc='计算残差')
     )
     resid_results = [x for x in resid_results if x is not None and not x.empty]
     if not resid_results:
         print('未生成可用残差：请检查beta表或有效样本区间')
         return
     # 合并结果
-    all_resid = pd.concat(resid_results)
-    db_utils.write_to_db(all_resid, 'stock_resids', save_mode='append')
+    all_resid = pd.concat(resid_results, ignore_index=True)
+    # upsert：重跑不会产生重复行
+    db_utils.write_to_db(all_resid, 'stock_resids', save_mode='upsert',
+                         dedup_keys=['ts_code', 'trade_date'])
 
 def calc_spec_vol():
     """
@@ -266,7 +353,11 @@ def calc_spec_vol():
     WHERE trade_date >= '{start_str}' AND trade_date <= '{dates_to_download[-1]}'
     ORDER BY ts_code, trade_date
     """
-    df = db_utils.read_sql(query)
+    try:
+        df = db_utils.read_sql(query)
+    except Exception as e:
+        print(f"⚠️ 读取 stock_resids 失败（可能尚未生成，请先运行 calc_resid）：{e}")
+        return
 
     if df.empty:
         print("stock_resids 为空，请先运行 calc_resid()")
@@ -287,10 +378,46 @@ def calc_spec_vol():
         print("没有可保存的特质波动率数据（残差历史可能不足 20 个交易日）")
         return
 
-    db_utils.write_to_db(result, 'spec_vol', save_mode='append')
+    # upsert：重跑不会产生重复行
+    db_utils.write_to_db(result, 'spec_vol', save_mode='upsert',
+                         dedup_keys=['ts_code', 'trade_date'])
     print(f"特质波动率因子计算完成，共 {len(result)} 条记录")
 def winsorize(series, n=3):
     """按 n 倍标准差缩尾，将超过范围的值替换为边界值"""
     mean, std = series.mean(), series.std()
     return series.clip(mean - n * std, mean + n * std)
 
+
+def rebuild_all():
+    """
+    【2026-11 新增】全量重建因子链。
+
+    为什么不直接调 calc_resid()：
+        calc_resid / calc_spec_vol 都是"增量"逻辑 —— 库里已经是最新就直接 return。
+        但改了算法（比如 beta 从全样本换成滚动窗口）时，旧数据是错的，
+        必须先把派生表清掉，才会重算历史。
+
+    顺序：清空派生表 → 定价因子 → beta/残差 → 特质波动率
+    """
+    from quant_infra.db_utils import init_db
+
+    print('=' * 50)
+    print('全量重建：将清空 pricing_factors / stock_betas / stock_resids / spec_vol')
+    print('=' * 50)
+
+    conn = init_db()
+    for t in ['pricing_factors', 'stock_betas', 'stock_resids', 'spec_vol']:
+        conn.execute(f'DROP TABLE IF EXISTS {t}')
+        print(f'  已清空 {t}')
+    conn.close()
+
+    print('\n>>> 第 1/3 步：重算定价因子')
+    compute_pricing_factors()
+
+    print('\n>>> 第 2/3 步：重算滚动 beta 与残差')
+    calc_resid()
+
+    print('\n>>> 第 3/3 步：重算特质波动率')
+    calc_spec_vol()
+
+    print('\n✅ 全量重建完成')

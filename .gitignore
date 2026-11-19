@@ -40,3 +40,13 @@ env/
 *.blg
 # 明确允许 PDF 上传
 !*.pdf
+
+
+# 虚拟环境（本机，含绝对路径，不可移植）
+.venv/
+
+# macOS 系统文件
+.DS_Store
+
+# 临时测试图
+maotai_price*.png
