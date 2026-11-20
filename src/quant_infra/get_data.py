@@ -150,7 +150,29 @@ def get_trade(start_date, end_date):
     """获取交易日历"""
     pro = _get_pro_client()
     df = pro.trade_cal(exchange='SSE', is_open='1', start_date=start_date, end_date=end_date, fields='cal_date')
-    df.to_csv(f'{BASIC_INFO_PATH}/trade_day.csv', index=False)
+    # 【2026-11-20 修复1】接口可能因网络/代理异常返回空表。
+    # 空结果绝不能覆盖本地已有的交易日历，否则整个数据管道会因 KeyError 崩溃。
+    if df is None or df.empty or 'cal_date' not in df.columns:
+        raise RuntimeError(
+            f'交易日历获取失败（返回 {0 if df is None else len(df)} 行）：'
+            f'{start_date}~{end_date}，本地 trade_day.csv 未被覆盖。'
+        )
+        # 【2026-11-20 修复2】与本地已有日历合并，而不是覆盖。
+    # 否则"只补最近一段"会把历史日历整段抹掉（数据截断）。
+    csv_path = Path(f'{BASIC_INFO_PATH}/trade_day.csv')
+    new_cal = df['cal_date'].astype(str)     # 统一成字符串，避免 int/str 混合导致排序失败
+    if csv_path.exists():
+        try:
+            old = pd.read_csv(csv_path, dtype={'cal_date': str})   # 显式指定为字符串
+            if 'cal_date' in old.columns:
+                new_cal = (pd.concat([old['cal_date'].astype(str), new_cal], ignore_index=True)
+                             .drop_duplicates()
+                             .sort_values()
+                             .reset_index(drop=True))
+        except Exception as e:
+            print(f'[警告] 读取旧交易日历失败，将用新数据重建：{e}')   # 不静默
+    df = pd.DataFrame({'cal_date': new_cal})
+    df.to_csv(csv_path, index=False)
     return df
 
 def fetch_bar_by_single_date(date):  ## 增加重试机制，避免偶尔的网络问题导致数据缺失
@@ -278,8 +300,15 @@ def get_dates_todo(table_name,ts_code=None,start_date= START_DATE):
     trade_day_path = Path(f'{BASIC_INFO_PATH}/trade_day.csv')
     trade_day_path.parent.mkdir(parents=True, exist_ok=True)  # 确保父目录存在
     # 初始化读取交易日历并比较
+    # 【2026-11-20 修复】本地日历可能为空/损坏（例如曾被空返回覆盖），
+    # 此时视为"无日历"，走重新下载，而不是让整个流程崩在 KeyError。
+    trade_days = pd.DataFrame()
     if trade_day_path.exists():
-        trade_days = pd.read_csv(trade_day_path)
+        try:
+            trade_days = pd.read_csv(trade_day_path)
+        except Exception:
+            trade_days = pd.DataFrame()
+    if not trade_days.empty and 'cal_date' in trade_days.columns:
         max_trade_day = trade_days['cal_date'].astype(str).max()
     else:
         max_trade_day = '0'
