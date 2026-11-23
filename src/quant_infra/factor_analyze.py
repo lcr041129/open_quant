@@ -200,6 +200,13 @@ def specific_group(fac, stk, group_set, bench_df, n_groups=10, pathway_delay=0, 
 
         stk_p.sort_values(["ts_code", "trade_date"], inplace=True)
         fac_p.sort_values(["ts_code", "trade_date"], inplace=True)
+        
+        # 【2026-11-21 修复】把同一周期内每只股票的 trade_date 统一成"全市场该周期的最后一个交易日"。
+        # 原实现用"每只股票各自的月内最后交易日"，导致停牌股把一个月拆成多个碎片截面，
+        # 后续按 trade_date 透视时，几百个"只有几只股票"的假截面会混入 IC 平均，把真信号稀释掉。
+        _canon = stk.groupby(period_col)["trade_date"].max()
+        fac_p["trade_date"] = fac_p[period_col].map(_canon)
+        stk_p["trade_date"] = stk_p[period_col].map(_canon)
 
         # 计算下一周期的收益（Look-ahead return）
         stk_p[next_ret_col] = stk_p.groupby("ts_code")[ret_col].shift(-1)
@@ -238,7 +245,7 @@ def specific_group(fac, stk, group_set, bench_df, n_groups=10, pathway_delay=0, 
         IR = float(
             IC / ic_valid.std() ## 默认为样本标准差
             ) if ic_valid.std() > 0 else np.nan
-
+    print(f'[DEBUG] {group_set[0]}-{group_set[1]} IC={IC:.6f} IR={IR:.4f} 期数={len(ic_valid)}')
     ## 分组收益分析（看单调性）
     ## 按照当期因子值来分组（向量化分位分组，替代逐组 qcut）
 
