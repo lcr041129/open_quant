@@ -1,4 +1,5 @@
 import tushare as ts
+import duckdb
 import pandas as pd
 import numpy as np
 import time
@@ -329,8 +330,13 @@ def get_dates_todo(table_name,ts_code=None,start_date= START_DATE):
     except RuntimeError:
         # db_utils 已将锁定/占用等严重错误包装为 RuntimeError，直接向上抛出
         raise
-    except Exception:
-        # 表不存在是首次运行的正常情况，视为无历史数据
+    except duckdb.CatalogException:
+        # 【2026-11-26 修复】只有「表不存在」才是首次运行的正常情况。
+        # 原来写的是 except Exception，把「列名写错」（BinderException）这类编码错误
+        # 也一起吞了：stock_betas 的日期列叫 as_of 而不叫 trade_date，
+        # 查 MAX(trade_date) 会报 BinderException，却被当成「表是空的」，
+        # 静默返回全部 2915 个交易日（2016-01-04 ~ 2027-12-31）。
+        # 现在只吞 CatalogException，其它错误立刻暴露。
         table_max_day = '0'
     
     # 若表数据落后于最新交易日，则需要返回需要更新的日期列表，下载最新交易数据
