@@ -206,16 +206,155 @@ def check_column_type_consistency(con):
                   + "；".join(msgs),
     }
 
+# ==================== 检查 8：极端收益（削顶检测） ====================
+def check_extreme_returns(con, table="stock_bar", cap=35.0):
+    """
+    检查 8：极端收益 —— 全库是否存在"被削顶"的痕迹
 
-# ==================== 入口 ====================
+    背景：A 股存在大量合法的 |pct_chg| >= 35% 记录
+          （科创板/创业板新股上市首日不限涨跌幅，可涨 200%+；
+            主板新股首日上限 44%）。
+          如果全库一条都没有，且最大值恰好卡在下限，说明下载时做过过滤。
+
+    判据：
+        有 |pct_chg| >= cap 的记录            → pass
+        一条都没有，且首日涨跌幅也全都 < cap  → warn（疑似削顶）
+    """
+    p_min, p_max, q_lo, q_hi, n_over = con.execute(f"""
+        SELECT min(pct_chg), max(pct_chg),
+               quantile_cont(pct_chg, 0.001),
+               quantile_cont(pct_chg, 0.999),
+               count(*) FILTER (WHERE abs(pct_chg) >= {cap})
+        FROM {table}
+    """).fetchone()
+
+    # 每只股票"库里第一条记录"的最大涨跌幅（真正的上市首日若缺失，会被这里暴露）
+    first_max = con.execute(f"""
+        WITH f AS (
+            SELECT pct_chg,
+                   row_number() OVER (PARTITION BY ts_code ORDER BY trade_date) AS rn
+            FROM {table}
+        )
+        SELECT max(pct_chg) FROM f WHERE rn = 1
+    """).fetchone()[0]
+
+    detail = (f"全库 |pct_chg| 最大值 {max(abs(p_min), abs(p_max)):.2f}%，"
+              f"千分之一分位 {q_lo:.2f}%、千分之999分位 {q_hi:.2f}%；"
+              f"|pct_chg|>={cap:.0f}% 的记录 {n_over} 条；"
+              f"各股首条记录最大涨幅 {first_max:.2f}%")
+
+    if n_over > 0:
+        status = "pass"
+    else:
+        status = "warn"
+        detail += f" → 疑似下载时按 |pct_chg|>={cap:.0f}% 削顶（新股首日会整行消失）"
+
+    return {"name": f"极端收益 ({table})", "status": status, "detail": detail}
+
+
+# ==================== 检查 10：价格断层（代码迁移/数据断裂） ====================
+def check_price_gaps(con, table="stock_bar", ratio=5.0):
+    """
+    检查 10：价格断层 —— 相邻两行 pre_close 与上日 close 相差 ratio 倍以上的记录
+
+    与「除权」的区别：除权一般在 5%~30% 量级；
+    相差 5 倍以上基本不是除权，而是「代码迁移 / 数据断裂」
+    （典型：北交所 920 系列由新三板 8/4 开头迁入，价格被重设）。
+
+    判据：
+        0 条        → pass
+        >0 条       → warn（需逐条确认是否可解释）
+    """
+    rows = con.execute(f"""
+        WITH s AS (
+            SELECT ts_code, trade_date, pre_close,
+                   lag(close) OVER (PARTITION BY ts_code ORDER BY trade_date) AS prev_close
+            FROM {table}
+        )
+        SELECT
+            CASE WHEN ts_code LIKE '%.BJ' THEN '北交所'
+                 WHEN ts_code LIKE '300%' OR ts_code LIKE '301%' THEN '创业板'
+                 WHEN ts_code LIKE '688%' OR ts_code LIKE '689%' THEN '科创板'
+                 ELSE '沪深主板' END AS board,
+            count(*) AS n
+        FROM s
+        WHERE prev_close > 0
+          AND (pre_close / prev_close > {ratio} OR pre_close / prev_close < 1.0 / {ratio})
+        GROUP BY 1 ORDER BY 2 DESC
+    """).df()
+
+    if rows.empty:
+        return {
+            "name": f"价格断层 ({table})",
+            "status": "pass",
+            "detail": f"无相邻日价格跳变超过 {ratio:.0f} 倍的记录",
+        }
+
+    total = int(rows["n"].sum())
+    parts = "、".join(f"{r['board']}={int(r['n'])}" for _, r in rows.iterrows())
+    return {
+        "name": f"价格断层 ({table})",
+        "status": "warn",
+        "detail": f"{total:,} 条相邻日价格跳变 >{ratio:.0f} 倍：{parts}（非除权，需逐条确认）",
+    }
+
+
+# ==================== 检查 9：个股首日完整性（行是否被删） ====================
+def check_ipo_first_day(con, bar_table="stock_bar", basic_table="stock_basic",
+                        data_start="20160104"):
+    """
+    检查 9：个股上市首日是否缺失 —— 用于发现「下载时按阈值删行」
+
+    做法：拿 stock_basic.list_date（真实上市日）对比 stock_bar 里每只股票的最早交易日。
+          只看「数据期内上市」的股票（list_date > data_start），否则 2016 年以前上市的
+          股票会被误判（它们在库里的首日是数据起点，不是上市日）。
+
+    判据：
+        首日缺失 0 只                    → pass
+        首日缺失 > 0 只                  → warn（说明有行被删）
+    """
+    row = con.execute(f"""
+        WITH f AS (
+            SELECT ts_code, min(trade_date) AS first_date FROM {bar_table} GROUP BY 1
+        )
+        SELECT
+            count(*) FILTER (WHERE b.list_date > '{data_start}')                      AS n_listed_in_window,
+            count(*) FILTER (WHERE b.list_date > '{data_start}'
+                               AND f.first_date > b.list_date)                        AS n_missing_first,
+            count(*) FILTER (WHERE b.list_date > '{data_start}'
+                               AND f.first_date = b.list_date)                        AS n_ok
+        FROM f JOIN {basic_table} b USING (ts_code)
+    """).fetchone()
+
+    n_window, n_missing, n_ok = row
+
+    if n_missing == 0:
+        return {
+            "name": "个股首日完整性",
+            "status": "pass",
+            "detail": f"数据期内上市 {n_window} 只，首日记录齐全",
+        }
+
+    return {
+        "name": "个股首日完整性",
+        "status": "warn",
+        "detail": (f"数据期内上市 {n_window} 只，其中 {n_missing} 只缺少上市首日记录"
+                   f"（占比 {100*n_missing/max(n_window,1):.1f}%）——"
+                   f"下载时按 |pct_chg| 阈值删行的痕迹，首日涨幅超阈值的整行消失"),
+    }
+
+
 if __name__ == "__main__":
     # ---------- 真实库 ----------
     con = duckdb.connect(DB_PATH, read_only=True)
     try:
-        print("[真实库]    ", check_duplicate_rows(con))
+        print("[唯一性-app] ", check_duplicate_rows(con, "index_data"))
         print("[覆盖度]    ", check_daily_coverage(con))
         print("[对齐]      ", check_table_alignment(con))
         print("[结构]      ", check_column_type_consistency(con))
+        print("[极端收益]  ", check_extreme_returns(con))
+        print("[断层]      ", check_price_gaps(con))
+        print("[首日完整性]", check_ipo_first_day(con))
     finally:
         con.close()
 
