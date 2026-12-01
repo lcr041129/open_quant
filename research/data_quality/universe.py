@@ -21,15 +21,20 @@ def get_universe(con, date, exclude_st=True, exclude_bj=True,
         codes -= codes_BJ
 
     # ③ 剔除次新股
+    # 【2026-12-01 修复】原实现把「数据里的第 n 个交易日」当成「上市后第 n 个交易日」，
+    # 导致 list_date 早于数据起点的老股（如 1999 年上市的浦发银行）在 2016 年
+    # 被误判为次新，整个 2016 年的股票池为空。
+    # 修复：list_date 早于数据第一天的，一律视为老股，直接放行。
     old_enough = set(con.execute("""
         WITH cal AS (SELECT DISTINCT trade_date FROM stock_bar)
         SELECT s.ts_code
         FROM stock_basic s
         JOIN cal c ON c.trade_date >= s.list_date AND c.trade_date <= ?
-        GROUP BY s.ts_code
-        HAVING count(*) >= ?
+        GROUP BY s.ts_code, s.list_date
+        HAVING s.list_date < (SELECT min(trade_date) FROM stock_bar)
+            OR count(*) >= ?
     """, [date, min_list_days]).df()["ts_code"])
-    codes &= old_enough                     
+    codes &= old_enough
 
     # ④ 剔除 ST
     if exclude_st:
@@ -84,7 +89,10 @@ def build_universe_table(con_write, min_list_days=250, table="universe"):
     JOIN listed l ON h.trade_date = l.trade_date AND h.ts_code = l.ts_code
     JOIN stock_basic b ON b.ts_code = h.ts_code
     WHERE h.ts_code NOT LIKE '%.BJ'
-      AND l.days_listed >= {min_list_days}
+      AND (
+            b.list_date < (SELECT min(trade_date) FROM stock_bar)
+            OR l.days_listed >= {min_list_days}
+          )
       AND b.name NOT LIKE '%ST%'
     """
     df = con_write.execute(sql).df()
