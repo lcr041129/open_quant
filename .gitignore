@@ -50,3 +50,6 @@ env/
 
 # 临时测试图
 maotai_price*.png
+# 因子分析中间产物（可从脚本重算）
+research/factor_analysis/output/*.csv
+!research/factor_analysis/output/knife2_ic_by_size.csv

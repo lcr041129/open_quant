@@ -112,7 +112,7 @@ if __name__ == "__main__":
 
     # 存下来供画图
     # 注：本机未装 pyarrow，故存 CSV 而非 parquet
-    out = Path(__file__).resolve().parents[2] / "factor_mining" / "knife_analysis"
+    out = Path(__file__).resolve().parent / "output"
     out.mkdir(parents=True, exist_ok=True)
     cmp = d_raw.merge(d_neu, on="ym", suffixes=("_raw", "_neu"))
     cmp.to_csv(out / "knife1_ic_compare.csv", index=False)
