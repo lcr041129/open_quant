@@ -80,7 +80,15 @@
 ## 五、复现
 
 ```bash
-./.venv/bin/python research/data_quality/run_checks.py     # 确认数据状态
-./.venv/bin/python research/data_quality/universe.py       # 重建 universe 表
-# IC 对比脚本见本文件的生成过程（临时脚本，未入库）
+# ① 确认数据状态（7 项体检）
+./.venv/bin/python research/data_quality/run_checks.py
+
+# ② 重建 universe 表
+./.venv/bin/python research/data_quality/universe.py
+
+# ③ 跑 IC 对比（本文件所有数字都由它产出）
+./.venv/bin/python research/data_quality/compare_universe_impact.py
 ```
+
+`compare_universe_impact.py` 会依次输出：
+主结果表、逐条件分解表、分年度 IC —— 与本文件前几节的数字一一对应。
