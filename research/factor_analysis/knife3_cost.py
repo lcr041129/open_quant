@@ -75,12 +75,18 @@ COST_BPS = 7.5          # 单边成本（基点），双边共 15 bps
 
 def build_portfolios(df: pd.DataFrame, fac_col: str = "resid") -> pd.DataFrame:
     """每月按 fac_col 分 10 组，返回 DataFrame[ym, long_ret, short_ret, ls_ret]"""
-    # TODO: 写你的实现
-    #   提示：
-    #   df["q"] = df.groupby("ym")[fac_col].transform(
-    #       lambda x: pd.qcut(x, N_GROUPS, labels=False))
     #   多头 = q == N_GROUPS-1，空头 = q == 0
-    raise NotImplementedError("第 ③ 刀待实现：build_portfolios")
+    df = df.copy()
+    df["q"] = df.groupby("ym")[fac_col].transform(lambda x: pd.qcut(x, N_GROUPS, labels = False))
+    long_df = df[df["q"] == N_GROUPS - 1]
+    short_df = df[df["q"] == 0]
+    long_ret = long_df.groupby("ym")["next_ret"].mean()
+    short_ret = short_df.groupby("ym")["next_ret"].mean()
+    ls_ret = long_ret - short_ret 
+    out = pd.DataFrame({"long_ret": long_ret, "short_ret": short_ret, "ls_ret": ls_ret}).dropna()
+    return out.reset_index()
+
+    
 
 
 def compute_turnover(df: pd.DataFrame, fac_col: str = "resid") -> pd.Series:
