@@ -66,41 +66,37 @@ def add_groups(df, fac_col="resid"):
     return d
 
 
-def metrics(d, label):
-    """给定一个已分好组的表，算各项指标"""
-    mkt = d.groupby("ym")["next_ret"].mean()
+def portfolio_stats(d, qs, full_mkt):
+    """给定组号集合 qs，算该组合的 毛超额 / 换手 / 净超额 / 净IR"""
+    r = d[d["q"].isin(qs)].groupby("ym")["next_ret"].mean()
+    ex = (r - full_mkt).dropna()
 
-    # 各组月均收益
-    gmean = d.groupby("q")["next_ret"].mean() * 100
-
-    def long_excess(qs):
-        r = d[d["q"].isin(qs)].groupby("ym")["next_ret"].mean()
-        ex = (r - mkt).dropna()
-        gross = ex.mean() * 12
-        vol = ex.std() * np.sqrt(12)
-        return gross, vol
-
-    # 前 10% 与 前 30% 的毛超额
-    ex10_g, ex10_v = long_excess([N_GROUPS - 1])
-    ex30_g, ex30_v = long_excess([N_GROUPS - 1, N_GROUPS - 2, N_GROUPS - 3])
-
-    # 换手率：前 10% 组合（无缓冲）
-    L = {m: set(g[g["q"] == N_GROUPS - 1]["ts_code"]) for m, g in d.groupby("ym")}
+    # 该组合自己的换手率
+    L = {m: set(g[g["q"].isin(qs)]["ts_code"]) for m, g in d.groupby("ym")}
     ms = sorted(L)
-    to = pd.Series([len(L[ms[i-1]] - L[ms[i]]) / len(L[ms[i-1]]) for i in range(1, len(ms))])
+    to = np.mean([len(L[ms[i-1]] - L[ms[i]]) / len(L[ms[i-1]]) for i in range(1, len(ms))])
 
-    net10 = ex10_g - to.mean() * COST_BPS / 10000
-    net30 = ex30_g - to.mean() * COST_BPS / 10000
+    net = ex - to * COST_BPS / 10000
+    ir = lambda s: s.mean() / s.std() * np.sqrt(12) if s.std() > 0 else np.nan
+    return dict(毛超额=ex.mean() * 12, 换手=to, 净超额=net.mean() * 12, 净IR=ir(net))
+
+
+def metrics(d, label, full_mkt):
+    """一行为一个方案，分别报 前10% 与 前30% 两个组合"""
+    gmean = d.groupby("q")["next_ret"].mean() * 100
+    s10 = portfolio_stats(d, [N_GROUPS - 1], full_mkt)
+    s30 = portfolio_stats(d, [N_GROUPS - 1, N_GROUPS - 2, N_GROUPS - 3], full_mkt)
     return {
         "方案": label,
         "组7月均": f"{gmean.get(N_GROUPS-3, np.nan):+.3f}%",
         "组8月均": f"{gmean.get(N_GROUPS-2, np.nan):+.3f}%",
         "组9月均": f"{gmean.get(N_GROUPS-1, np.nan):+.3f}%",
-        "前10%超额": f"{ex10_g:.2%}",
-        "前10%净IR": round(net10 / ex10_v, 2) if ex10_v > 0 else np.nan,
-        "前30%超额": f"{ex30_g:.2%}",
-        "前30%净IR": round(net30 / ex30_v, 2) if ex30_v > 0 else np.nan,
-        "前10%换手": f"{to.mean():.1%}",
+        "前10%超额": f"{s10['毛超额']:.2%}",
+        "前10%换手": f"{s10['换手']:.1%}",
+        "前10%净IR": round(s10["净IR"], 2),
+        "前30%超额": f"{s30['毛超额']:.2%}",
+        "前30%换手": f"{s30['换手']:.1%}",
+        "前30%净IR": round(s30["净IR"], 2),
     }
 
 
@@ -127,10 +123,13 @@ if __name__ == "__main__":
     df = load_panel()
     print(f"   {len(df):,} 行，换手率缺失 {df['turnover_rate'].isna().sum():,} 行\n")
 
+    # 全市场等权基准（固定不变，不随过滤变化）
+    FULL_MKT = df.groupby("ym")["next_ret"].mean()
+
     rows = []
 
     # A. 基准
-    rows.append(metrics(add_groups(df), "A. 基准（不过滤）"))
+    rows.append(metrics(add_groups(df), "A. 基准（不过滤）", FULL_MKT))
 
     # B / C. 剔除低流动性
     for pct in [20, 30]:
@@ -139,11 +138,11 @@ if __name__ == "__main__":
             thr = g["turnover_rate"].quantile(pct / 100)
             keep.append(g[g["turnover_rate"] > thr])
         sub = pd.concat(keep, ignore_index=True)
-        rows.append(metrics(add_groups(sub), f"{'B' if pct==20 else 'C'}. 剔除换手率最低 {pct}%"))
+        rows.append(metrics(add_groups(sub), f"{'B' if pct==20 else 'C'}. 剔除换手率最低 {pct}%", FULL_MKT))
 
     # D. 对换手率正交化
     dfn = neutral_against_turnover(df)
-    rows.append(metrics(add_groups(dfn, "resid_liq"), "D. 因子对换手率正交化"))
+    rows.append(metrics(add_groups(dfn, "resid_liq"), "D. 因子对换手率正交化", FULL_MKT))
 
     tab = pd.DataFrame(rows)
     print("=== 四种处理方式对比（成本 30bps）===")
