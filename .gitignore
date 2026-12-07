@@ -52,7 +52,10 @@ env/
 maotai_price*.png
 # 因子分析中间产物（可从脚本重算）
 research/factor_analysis/output/*.csv
+# 小型结果表入库（大中间产物不入）
 !research/factor_analysis/output/knife2_ic_by_size.csv
+!research/factor_analysis/output/knife3c_*.csv
+!research/factor_analysis/output/knife3d_liquidity.csv
 
 # 用户自己的临时测试脚本（保留，但不进版本库）
 research/data_quality/personal_checks.py
