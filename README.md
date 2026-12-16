@@ -1,18 +1,57 @@
 # open_quant — 量化基础框架
 
-[![CI](https://github.com/ShenzhenLime/open_quant/actions/workflows/ci.yml/badge.svg)](https://github.com/ShenzhenLime/open_quant/actions/workflows/ci.yml)
+[![CI](https://github.com/YOUR-GITHUB-NAME/open_quant/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR-GITHUB-NAME/open_quant/actions/workflows/ci.yml)
 
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/chart?repos=ShenzhenLime/open_quant&type=date&legend=top-left&sealed_token=fUmmcQA60uDDuav0Vj66OzZoJkv4eZeI9QgmDY1LbS7lIHtneyP2qhSSmSFw_c8T6u1L04NRRZK-1wACWGNi_IlXp2rlTz5Pm5PnXgQUeGAPd8Dzj9MyNA)](https://www.star-history.com/?repos=ShenzhenLime%2Fopen_quant&type=date&legend=top-left)
-
-**使用示例视频**：【耗时一个月，我搭建了最适合新手的完整量化框架。】 https://www.bilibili.com/video/BV1skXeBTEq3/?share_source=copy_web&vd_source=268eee2a1463962256f74e1052f0bbc1
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+> 在 [ShenzhenLime/open_quant](https://github.com/ShenzhenLime/open_quant) 的基础上，**重写了因子评估与回测层**，
+> 跑通「数据体检 → 因子检验 → 可交易回测」的完整链路。
+> 研究报告：[docs/FACTOR_REPORT.md](docs/FACTOR_REPORT.md)
 
 ---
 
-## 我的改动（What I changed and why）
+## 结果速览
+
+**A 股 2016-08 ~ 2026-10 ｜ 123 个月 ｜ 452,672 个股票-月 ｜ 4,938 只股票 ｜ DuckDB 1.4 GB**
+
+| | |
+|---|---|
+| **因子** | **特质波动率（IVOL）** —— 20 日四因子残差标准差，取负 |
+| **月度 Rank IC** | **0.0989（t = 7.76）** |
+| **是不是市值影子** | **不是**：市值只解释 0.9% 截面方差；市值中性化后 IC 几乎不变 |
+| **是不是彩票偏好（MAX）影子** | **不是**：对 MAX 正交化后仍保留 **54.1%** 预测力（残差 IC 0.0535，t = 7.50） |
+| **分域** | 中小盘更强（组 2 IC 0.128）；大盘减半（0.062） |
+| **成本（面板口径）** | 多空毛 18.45%/年 → 扣 30bps 净 15.77%/年；多头端 8.61%，相对全市场等权 **+3.76%** |
+| **可交易回测（事件驱动，250 万）** | 年化 **6.70%**、夏普 **0.37**、月换手 **26.6%**、超额 **+1.44%**（vs 全市场等权 5.27%） |
+| **策略容量** | 250 / 500 / 1000 / 2000 万 → 年化 **6.70 / 7.80 / 8.39 / 8.75%** |
+
+## 我在这套框架上做的拓展
+
+| 拓展 | 内容 |
+|---|---|
+| **评估层重建** | 月频面板 + Rank IC；修复 4 处前视 / 口径问题（原版 101% 年化 → 修正后 18.45%） |
+| **时点股票池** | 按日生成；剔北交所 / ST / 次新，避免幸存者偏差 |
+| **数据体检** | 12 项检查 → 8 类缺陷（[docs/DATA_ISSUES.md](docs/DATA_ISSUES.md)） |
+| **因子检验** | 三刀（市值中性化 / 分域 / 成本）+ MAX、特质偏度、峰度、换手率波动、Amihud 五个候选因子的正交化对照 |
+| **事件驱动回测引擎** | 自写：整手下单、涨跌停/停牌、佣金（含最低 5 元/笔）+ 印花税（分段）+ 买卖价差、**除权除息现金补偿**、逐日净值 |
+| **容量分析** | 不同初始资金下的收益 / 超额敏感性（250 万 ~ 2000 万） |
+
+## 三条结论
+
+1. **因子有效**：月度 Rank IC 0.0989（t = 7.76），不是市值或彩票偏好的影子
+2. **但超额很薄**：面板多头超额 +3.76%/年；进入可交易账户（250 万、含成本、整手）后剩 **+1.44%/年**，**alpha t = 1.42 不显著**
+3. **成本与容量是瓶颈**：成本 1.66%/年，其中「最低 5 元/笔」佣金占 **54%**；资金做到 1000 万，年化 8.39%
+
+## 复现
+
+```bash
+pip install -e .
+./.venv/bin/python research/run_all.py     # 数据体检 → 三刀 → MAX 正交化 → 事件回测，约 48 秒
+```
+
+> 需要 `Data/data.db`（DuckDB，1.4 GB，未入库）。
+
+---
+
+## 附录：改动与审计（What I changed and why）
 
 > 这个仓库 fork 自 [ShenzhenLime/open_quant](https://github.com/ShenzhenLime/open_quant)。
 > **数据获取层保留原版**；**因子计算、评估与回测层是重写的**。
@@ -332,3 +371,15 @@ pip install -e .
 ```bash
 TS_TOKEN=你的token
 ```
+
+---
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/chart?repos=ShenzhenLime/open_quant&type=date&legend=top-left&sealed_token=fUmmcQA60uDDuav0Vj66OzZoJkv4eZeI9QgmDY1LbS7lIHtneyP2qhSSmSFw_c8T6u1L04NRRZK-1wACWGNi_IlXp2rlTz5Pm5PnXgQUeGAPd8Dzj9MyNA)](https://www.star-history.com/?repos=ShenzhenLime%2Fopen_quant&type=date&legend=top-left)
+
+**使用示例视频**：【耗时一个月，我搭建了最适合新手的完整量化框架。】 https://www.bilibili.com/video/BV1skXeBTEq3/?share_source=copy_web&vd_source=268eee2a1463962256f74e1052f0bbc1
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+---
+
