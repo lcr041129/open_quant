@@ -1,6 +1,6 @@
 # open_quant — 量化基础框架
 
-[![CI](https://github.com/YOUR-GITHUB-NAME/open_quant/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR-GITHUB-NAME/open_quant/actions/workflows/ci.yml)
+[![CI](https://github.com/lcr041129/open_quant/actions/workflows/ci.yml/badge.svg)](https://github.com/lcr041129/open_quant/actions/workflows/ci.yml)
 
 > 在 [ShenzhenLime/open_quant](https://github.com/ShenzhenLime/open_quant) 的基础上，**重写了因子评估与回测层**，
 > 跑通「数据体检 → 因子检验 → 可交易回测」的完整链路。
