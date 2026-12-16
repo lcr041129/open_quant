@@ -1,6 +1,6 @@
 # 数据体检报告（Data Health Report）
 
-> 自动生成于 **2026-12-01 11:32**　|　数据库：`/Users/liuchenrui/Desktop/量化/open_quant/Data/data.db`
+> 自动生成于 **2026-12-16 09:37**　|　数据库：`/Users/liuchenrui/Desktop/量化/open_quant/Data/data.db`
 > 检查项：**7**　|　✅ pass **3**　⚠️ warn **4**　❌ fail **0**
 
 | # | 检查项 | 结果 | 明细 |
