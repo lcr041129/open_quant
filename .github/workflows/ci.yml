@@ -19,7 +19,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest pandas numpy duckdb matplotlib joblib tqdm scipy tushare
+          pip install pytest pandas numpy duckdb matplotlib joblib tqdm scipy tushare six
 
       - name: Versions
         run: |
