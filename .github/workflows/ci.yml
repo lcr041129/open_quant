@@ -28,4 +28,13 @@ jobs:
           pip list | grep -Ei "pandas|numpy|duckdb|pytest|matplotlib|joblib|tushare"
 
       - name: Run tests
-        run: pytest tests/ -q --tb=short
+        run: |
+          set +e
+          pytest tests/ -q --tb=short > /tmp/pytest_out.txt 2>&1
+          code=$?
+          tail -n 60 /tmp/pytest_out.txt
+          if [ $code -ne 0 ]; then
+            msg=$(tail -n 20 /tmp/pytest_out.txt | tr '\n' ' ' | cut -c1-1800)
+            echo "::error title=pytest failed::$msg"
+          fi
+          exit $code
