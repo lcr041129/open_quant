@@ -18,7 +18,13 @@ from universe import get_universe
 
 @pytest.fixture(scope="module")
 def con():
-    """整个测试文件共用一个只读连接"""
+    """整个测试文件共用一个只读连接。
+
+    ⚠️ Database 不在仓库里（Data/ 被 .gitignore 排除，1.4GB）。
+       没有 Data/data.db 时（例如 GitHub Actions）跳过这些测试。
+    """
+    if not Path(DB_PATH).exists():
+        pytest.skip("Data/data.db 不在仓库里——跳过需要数据库的测试")
     c = duckdb.connect(DB_PATH, read_only=True)
     yield c
     c.close()

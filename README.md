@@ -1,5 +1,7 @@
 # open_quant — 量化基础框架
 
+[![CI](https://github.com/ShenzhenLime/open_quant/actions/workflows/ci.yml/badge.svg)](https://github.com/ShenzhenLime/open_quant/actions/workflows/ci.yml)
+
 
 ## Star History
 
