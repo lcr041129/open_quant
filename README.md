@@ -8,6 +8,61 @@
 **使用示例视频**：【耗时一个月，我搭建了最适合新手的完整量化框架。】 https://www.bilibili.com/video/BV1skXeBTEq3/?share_source=copy_web&vd_source=268eee2a1463962256f74e1052f0bbc1
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
+---
+
+## 我的改动（What I changed and why）
+
+> 这个仓库 fork 自 [ShenzhenLime/open_quant](https://github.com/ShenzhenLime/open_quant)。
+> **数据获取层保留原版**；**因子计算、评估与回测层是重写的**。
+> 研究报告见 [docs/FACTOR_REPORT.md](docs/FACTOR_REPORT.md)。
+
+### 原版有什么问题（审计发现的）
+
+| # | 问题 | 后果 |
+|---|---|---|
+| 1 | 日度回测用「日历日 +1」推下一个周期 | **丢掉全部周一**（日度曲线只剩周二~周五） |
+| 2 | 年化用 `242/实际天数` 拉伸 | 凭空放大 27% |
+| 3 | 多空收益又减了一次基准 | 101% 里有 4.6% 是假的 |
+| 4 | 四因子 beta 用**全样本**拟合 | 残差含未来信息（前视偏差） |
+| 5 | 不扣交易成本、不剔不可成交 | 多空虚高 3–5 倍 |
+| 6 | 指数成分股只有最新一期 | 幸存者偏差 |
+| 7 | 删掉 \|涨跌幅\| ≥ 35% 的整行 | 高波股极端日消失 |
+| 8 | beta 只算一次、永不更新 | 新旧残差口径不一致 |
+| 9 | 全样本 3σ 缩尾 | 又一处未来信息 |
+| 10 | 月度收益用 `pct_chg` 求和（应为复利） | 有偏 |
+
+### 我怎么改的
+
+| 改动 | 位置 |
+|---|---|
+| **滚动 252 日 beta、每 60 交易日重估**（去前视）；周期标签→整数 ID | `src/quant_infra/factor_calc.py`、`factor_analyze.py` |
+| **时点股票池 universe**（剔北交所/ST/次新，按日生成） | `src/quant_infra/`、`research/data_quality/universe.py` |
+| **月度面板 + Rank IC 评估**（自写） | `research/factor_analysis/monthly_data.py` |
+| **任务 3「三刀」**：市值中性化 / 分域 / 成本 | `research/factor_analysis/knife1~3*.py` |
+| **任务 4 MAX 正交化对照组** | `research/factor_analysis/knife4_orthogonal.py` |
+| **事件驱动回测引擎**（整手、涨跌停、成本、除权除息、净值） | `research/backtest/engine.py` |
+| **数据体检**（8 类缺陷 → `docs/DATA_ISSUES.md`） | `research/data_quality/` |
+
+### 改完结论怎么变
+
+| 口径 | 原版 | 修正后 |
+|---|---|---|
+| 多空年化 | **101%**（日度 95.9%） | **18.45%（毛）/ 15.77%（净 30bps）** |
+| 月度 Rank IC | 0.05（`summary.csv`） | **0.0989（t = 7.76）** |
+| 事件驱动回测（250 万、含成本、整手） | — | **年化 6.70%，相对全市场等权 +1.44%** |
+
+**一条命令复现**（需要 `Data/data.db` 已存在，1.4GB，未入库）：
+
+```bash
+pip install -e .
+./.venv/bin/python research/run_all.py     # 数据体检 → 三刀 → MAX → 回测，约 1 分钟
+```
+
+产出：`docs/data_health_report.md`、`research/factor_analysis/output/knife*.csv`、
+`research/backtest/output/engine_nav.csv / engine_nav.png / nav_sensitivity.csv`。
+
+---
+
 ## 📖 写在前面
 
 > **熙熙攘攘，皆为利往，安于传道，能有几何？**
