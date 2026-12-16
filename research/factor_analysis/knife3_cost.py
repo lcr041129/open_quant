@@ -68,7 +68,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 import numpy as np
 import pandas as pd
 
-CSV = Path(__file__).resolve().parents[2] / "factor_mining" / "knife_analysis" / "knife1_neutralized.csv"
+HERE = Path(__file__).resolve().parent          # research/factor_analysis/
+OUT = HERE / "output"                           # 中间产物目录
+CSV = OUT / "knife1_neutralized.csv"            # 由 knife1_neutralize.py 生成
 N_GROUPS = 10
 COST_BPS = 7.5          # 单边成本（基点），双边共 15 bps
 
@@ -91,14 +93,63 @@ def build_portfolios(df: pd.DataFrame, fac_col: str = "resid") -> pd.DataFrame:
 
 def compute_turnover(df: pd.DataFrame, fac_col: str = "resid") -> pd.Series:
     """每月单边换手率（多头与空头平均）"""
-    # TODO: 写你的实现
-    #   提示：先按 ym 拿到多头/空头的 set，再用 set 差集算比例
-    raise NotImplementedError("第 ③ 刀待实现：compute_turnover")
+    df = df.copy()
+    df["q"] = df.groupby("ym")[fac_col].transform(lambda x: pd.qcut(x, N_GROUPS, labels = False))
+    # 算出多空头所有月份的月份-code对应关系
+    long_by_month = {m: set(g[g["q"] == N_GROUPS - 1]["ts_code"]) for m, g in df.groupby("ym")}
+    short_by_month = {m: set(g[g["q"] == 0]["ts_code"]) for m, g in df.groupby("ym")}
+    months = sorted(long_by_month)
+    # 按月份算出来前后两个月的多空头持股列表
+    rows = []
+    for i in range(1,len(months)):
+        now, next = months[i - 1], months[i]
+        now_code_l, next_code_l = long_by_month[now], long_by_month[next]
+        now_code_s, next_code_s = short_by_month[now], short_by_month[next]
+
+        if len(next_code_l) == 0 or len(next_code_s) == 0: continue
+
+        turnover_long = (len(now_code_l - next_code_l)) / len(now_code_l)
+        turnover_short = (len(now_code_s - next_code_s)) / len(now_code_s)
+        turnover = (turnover_long + turnover_short) / 2
+        rows.append((next, turnover))
+    # 返回一个换手率的列表
+    return pd.DataFrame(rows, columns = ["ym", "turnover"]).set_index("ym")["turnover"]
+
 
 
 if __name__ == "__main__":
-    df = pd.read_csv(CSV)
-    print(f"读入 {len(df):,} 行，{df['ym'].nunique()} 个月")
+    df = pd.read_csv(CSV, dtype={"ym": str, "canon": str})
+    print(f"读入 {len(df):,} 行，{df['ym'].nunique()} 个月\n")
 
-    # TODO: 调上面两个函数，算毛收益、净收益、年化、夏普、换手
-    print("\n待实现：请补完 build_portfolios / compute_turnover")
+    # ① 多空组合收益
+    port = build_portfolios(df)
+    print("=== 组合收益 ===")
+    print(port.head().to_string(index=False))
+    print(f"  形状: {port.shape}\n")
+
+    # ② 换手率
+    to = compute_turnover(df)
+    print("=== 换手率 ===")
+    print(f"  长度 {len(to)}（月数 - 1）")
+    print(f"  平均 {to.mean():.2%}   中位 {to.median():.2%}   "
+          f"范围 [{to.min():.2%}, {to.max():.2%}]")
+    print(f"  有 NaN: {to.isna().any()}\n")
+
+    # ③ 扣成本对比
+    port["turnover"] = to.reindex(port["ym"]).values
+    port["turnover"] = port["turnover"].fillna(0)        # 第一个月建仓，记 0
+    port["net_ret"] = port["ls_ret"] - port["turnover"] * (2 * COST_BPS / 10000)
+
+    print("=== 毛收益 vs 净收益 ===")
+    for col, label in [("ls_ret", "毛收益"), ("net_ret", "净收益")]:
+        r = port[col].dropna()
+        年化 = (1 + r).prod() ** (12 / len(r)) - 1
+        波动 = r.std() * np.sqrt(12)
+        print(f"  {label}: 年化 {年化:+.2%}   波动 {波动:.2%}   夏普 {年化/波动:.2f}")
+
+    print(f"\n  平均月换手: {port['turnover'].mean():.2%}")
+    print(f"  年化成本拖累: {port['turnover'].mean() * 2 * COST_BPS / 10000 * 12:.2%}")
+
+    # ④ 存表供画图
+    port.to_csv(OUT / "knife3_portfolios.csv", index=False)
+    print(f"\n已存：{OUT}/knife3_portfolios.csv")
