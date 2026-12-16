@@ -21,5 +21,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install pytest pandas numpy duckdb matplotlib joblib tqdm scipy tushare
 
+      - name: Versions
+        run: |
+          python -c "import sys; print(sys.version)"
+          python -m pytest --version
+          pip list | grep -Ei "pandas|numpy|duckdb|pytest|matplotlib|joblib|tushare"
+
       - name: Run tests
-        run: pytest -q
+        run: pytest tests/ -q --tb=short
